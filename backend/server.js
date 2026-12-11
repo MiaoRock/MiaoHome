@@ -30,6 +30,56 @@ app.use('/gallery', express.static(galleryDir));
 app.use('/thumbs', express.static(thumbDir));
 app.use('/story', express.static(storyDir));
 
+const excludedProjectDirs = new Set(['frontend', 'backend', 'pigchat']);
+
+async function readProjectIndex(directory) {
+    try {
+        return await fs.promises.readFile(path.join(directory, 'index.html'), 'utf8');
+    } catch (error) {
+        if (error.code === 'ENOENT' || error.code === 'ENOTDIR') return null;
+        throw error;
+    }
+}
+
+app.get('/api/projects', async (req, res) => {
+    try {
+        const root = process.env.PROJECTS_WWW_ROOT || '/srv/www';
+        const entries = await fs.promises.readdir(root, {withFileTypes: true});
+        const pages = new Map();
+        for (const entry of entries) {
+            if (!entry.isDirectory() || excludedProjectDirs.has(entry.name)) continue;
+            const project = path.resolve(root, entry.name);
+            for (const directory of [project, path.join(project, 'frontend')]) {
+                const html = await readProjectIndex(directory);
+                if (html === null) continue;
+                const title = html.match(/<title\b[^>]*>([\s\S]*?)<\/title>/i);
+                pages.set(directory, title?.[1].trim() || entry.name);
+            }
+        }
+        if (!pages.size) return res.json([]);
+
+        const configPath = process.env.PROJECTS_NGINX_CONFIG || '/etc/nginx/sites-enabled/personal.conf';
+        const config = (await fs.promises.readFile(configPath, 'utf8')).replace(/#[^\n]*/g, '');
+        const projects = [];
+        // Public single-level static mounts in the site's Nginx config.
+        const locations = /\blocation\s+(?:\^~\s+)?(\/[\w-]+\/)\s*\{([^{}]*)}/g;
+        for (const [, url, body] of config.matchAll(locations)) {
+            const directives = body.split(';').map(line => line.trim()).filter(Boolean);
+            if (!directives.every(line => /^(?:alias|index|try_files)\s/.test(line))) continue;
+            const alias = directives.find(line => /^alias\s+/.test(line));
+            if (!alias || !directives.some(line => /^index\s+index\.html(?:\s|$)/.test(line))) continue;
+            const directory = alias.replace(/^alias\s+/, '').replace(/^"(.+)"$/, '$1');
+            if (!path.isAbsolute(directory)) continue;
+            const title = pages.get(path.resolve(directory));
+            if (title) projects.push({url, title});
+        }
+        res.json(projects);
+    } catch (error) {
+        console.error('读取项目配置失败', error.message);
+        res.status(503).json({error: '项目列表暂不可用'});
+    }
+});
+
 app.get('/api/gallery', async (req, res) => {
     try {
         const files = await fs.promises.readdir(galleryDir);
